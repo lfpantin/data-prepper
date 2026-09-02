@@ -14,6 +14,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.opensearch.dataprepper.expression.ExpressionEvaluator;
+import org.opensearch.dataprepper.model.event.FieldConflictStrategy;
 import org.opensearch.dataprepper.metrics.PluginMetrics;
 import org.opensearch.dataprepper.model.event.Event;
 import org.opensearch.dataprepper.model.event.JacksonEvent;
@@ -59,6 +60,7 @@ class FlattenProcessorTest {
         lenient().when(mockConfig.getTagsOnFailure()).thenReturn(new ArrayList<>());
         lenient().when(mockConfig.getExcludeKeys()).thenReturn(new ArrayList<>());
         lenient().when(mockConfig.getFlattenSeparator()).thenReturn(".");
+        lenient().when(mockConfig.getConflictStrategy()).thenReturn(FieldConflictStrategy.OVERWRITE);
     }
 
     @Test
@@ -408,6 +410,110 @@ class FlattenProcessorTest {
 
     private FlattenProcessor createObjectUnderTest() {
         return new FlattenProcessor(pluginMetrics, mockConfig, expressionEvaluator);
+    }
+
+    @Test
+    void testDefaultStrategyOverwritesEntireExistingTarget() {
+        when(mockConfig.getSource()).thenReturn(SOURCE_KEY);
+        when(mockConfig.getTarget()).thenReturn(TARGET_KEY);
+        when(mockConfig.getConflictStrategy()).thenReturn(FieldConflictStrategy.OVERWRITE);
+
+        final FlattenProcessor processor = createObjectUnderTest();
+        final Record<Event> testRecord = createTestRecord(Map.of(
+                SOURCE_KEY, Map.of("a", "1", "b", "2"),
+                TARGET_KEY, Map.of("existing", "keep", "a", "old")));
+        final List<Record<Event>> resultRecord = (List<Record<Event>>) processor.doExecute(Collections.singletonList(testRecord));
+
+        final Event resultEvent = resultRecord.get(0).getData();
+        assertThat(resultEvent.get("target/a", Object.class), is("1"));
+        assertThat(resultEvent.get("target/b", Object.class), is("2"));
+        assertThat(resultEvent.containsKey("target/existing"), is(false));
+    }
+
+    @Test
+    void testSkipStrategyLeavesExistingTargetUntouched() {
+        when(mockConfig.getSource()).thenReturn(SOURCE_KEY);
+        when(mockConfig.getTarget()).thenReturn(TARGET_KEY);
+        when(mockConfig.getConflictStrategy()).thenReturn(FieldConflictStrategy.SKIP);
+
+        final FlattenProcessor processor = createObjectUnderTest();
+        final Record<Event> testRecord = createTestRecord(Map.of(
+                SOURCE_KEY, Map.of("a", "1"),
+                TARGET_KEY, Map.of("existing", "keep")));
+        final List<Record<Event>> resultRecord = (List<Record<Event>>) processor.doExecute(Collections.singletonList(testRecord));
+
+        final Event resultEvent = resultRecord.get(0).getData();
+        assertThat(resultEvent.get("target/existing", Object.class), is("keep"));
+        assertThat(resultEvent.containsKey("target/a"), is(false));
+    }
+
+    @Test
+    void testMergePreserveExistingKeysKeepsConflictingFields() {
+        when(mockConfig.getSource()).thenReturn(SOURCE_KEY);
+        when(mockConfig.getTarget()).thenReturn(TARGET_KEY);
+        when(mockConfig.getConflictStrategy()).thenReturn(FieldConflictStrategy.MERGE_PRESERVE_EXISTING_KEYS);
+
+        final FlattenProcessor processor = createObjectUnderTest();
+        final Record<Event> testRecord = createTestRecord(Map.of(
+                SOURCE_KEY, Map.of("a", "1", "b", "2"),
+                TARGET_KEY, Map.of("a", "existing", "x", "keep")));
+        final List<Record<Event>> resultRecord = (List<Record<Event>>) processor.doExecute(Collections.singletonList(testRecord));
+
+        final Event resultEvent = resultRecord.get(0).getData();
+        assertThat(resultEvent.get("target/a", Object.class), is("existing"));
+        assertThat(resultEvent.get("target/b", Object.class), is("2"));
+        assertThat(resultEvent.get("target/x", Object.class), is("keep"));
+    }
+
+    @Test
+    void testMergeOverwriteExistingKeysOverwritesConflictingFields() {
+        when(mockConfig.getSource()).thenReturn(SOURCE_KEY);
+        when(mockConfig.getTarget()).thenReturn(TARGET_KEY);
+        when(mockConfig.getConflictStrategy()).thenReturn(FieldConflictStrategy.MERGE_OVERWRITE_EXISTING_KEYS);
+
+        final FlattenProcessor processor = createObjectUnderTest();
+        final Record<Event> testRecord = createTestRecord(Map.of(
+                SOURCE_KEY, Map.of("a", "1", "b", "2"),
+                TARGET_KEY, Map.of("a", "existing", "x", "keep")));
+        final List<Record<Event>> resultRecord = (List<Record<Event>>) processor.doExecute(Collections.singletonList(testRecord));
+
+        final Event resultEvent = resultRecord.get(0).getData();
+        assertThat(resultEvent.get("target/a", Object.class), is("1"));
+        assertThat(resultEvent.get("target/b", Object.class), is("2"));
+        assertThat(resultEvent.get("target/x", Object.class), is("keep"));
+    }
+
+    @Test
+    void testMergePreserveOnNonMapTargetSkipsWrite() {
+        when(mockConfig.getSource()).thenReturn(SOURCE_KEY);
+        when(mockConfig.getTarget()).thenReturn(TARGET_KEY);
+        when(mockConfig.getConflictStrategy()).thenReturn(FieldConflictStrategy.MERGE_PRESERVE_EXISTING_KEYS);
+
+        final FlattenProcessor processor = createObjectUnderTest();
+        final Record<Event> testRecord = createTestRecord(Map.of(
+                SOURCE_KEY, Map.of("a", "1"),
+                TARGET_KEY, "a plain string"));
+        final List<Record<Event>> resultRecord = (List<Record<Event>>) processor.doExecute(Collections.singletonList(testRecord));
+
+        final Event resultEvent = resultRecord.get(0).getData();
+        assertThat(resultEvent.get("target", Object.class), is("a plain string"));
+    }
+
+    @Test
+    void testMergeOverwriteOnNonMapTargetReplacesValue() {
+        when(mockConfig.getSource()).thenReturn(SOURCE_KEY);
+        when(mockConfig.getTarget()).thenReturn(TARGET_KEY);
+        when(mockConfig.getConflictStrategy()).thenReturn(FieldConflictStrategy.MERGE_OVERWRITE_EXISTING_KEYS);
+
+        final FlattenProcessor processor = createObjectUnderTest();
+        final Record<Event> testRecord = createTestRecord(Map.of(
+                SOURCE_KEY, Map.of("a", "1", "b", "2"),
+                TARGET_KEY, "a plain string"));
+        final List<Record<Event>> resultRecord = (List<Record<Event>>) processor.doExecute(Collections.singletonList(testRecord));
+
+        final Event resultEvent = resultRecord.get(0).getData();
+        assertThat(resultEvent.get("target/a", Object.class), is("1"));
+        assertThat(resultEvent.get("target/b", Object.class), is("2"));
     }
 
     private Map<String, Object> createTestData() {

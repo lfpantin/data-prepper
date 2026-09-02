@@ -13,6 +13,7 @@ import com.fasterxml.jackson.annotation.JsonAlias;
 import jakarta.validation.constraints.AssertTrue;
 import jakarta.validation.constraints.NotNull;
 import jakarta.validation.constraints.Size;
+import org.opensearch.dataprepper.model.event.FieldConflictStrategy;
 import org.opensearch.dataprepper.model.annotations.ExampleValues;
 import org.opensearch.dataprepper.model.annotations.ExampleValues.Example;
 import org.opensearch.dataprepper.model.annotations.AlsoRequired;
@@ -50,6 +51,15 @@ public class FlattenProcessorConfig {
     @JsonPropertyDescription("When <code>true</code>, the processor removes all processed fields from the source. " +
             "The default is <code>false</code> which leaves the source fields.")
     private boolean removeProcessedFields = false;
+
+    @JsonProperty("conflict_strategy")
+    @JsonPropertyDescription("Defines the conflict resolution strategy when the <code>target</code> field already exists. " +
+            "Options are <code>skip</code> (skip the write entirely), " +
+            "<code>overwrite</code> (replace the entire target), " +
+            "<code>merge_preserve_existing_keys</code> (merge per-field, keeping existing values on conflict), " +
+            "and <code>merge_overwrite_existing_keys</code> (merge per-field, overwriting existing values on conflict). " +
+            "Default is <code>overwrite</code>.")
+    private FieldConflictStrategy conflictStrategy = FieldConflictStrategy.OVERWRITE;
 
     @JsonProperty("remove_list_elements")
     @JsonAlias(REMOVE_LIST_INDICES_KEY)
@@ -104,6 +114,10 @@ public class FlattenProcessorConfig {
 
     public boolean isRemoveProcessedFields() {
         return removeProcessedFields;
+    }
+
+    public FieldConflictStrategy getConflictStrategy() {
+        return conflictStrategy;
     }
 
     public boolean isRemoveListIndices() {

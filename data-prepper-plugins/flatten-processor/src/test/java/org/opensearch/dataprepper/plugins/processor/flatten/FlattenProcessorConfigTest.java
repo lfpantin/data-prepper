@@ -6,6 +6,7 @@
 package org.opensearch.dataprepper.plugins.processor.flatten;
 
 import org.junit.jupiter.api.Test;
+import org.opensearch.dataprepper.model.event.FieldConflictStrategy;
 
 import java.util.List;
 
@@ -24,5 +25,6 @@ class FlattenProcessorConfigTest {
         assertThat(FlattenProcessorConfig.getFlattenWhen(), equalTo(null));
         assertThat(FlattenProcessorConfig.getTagsOnFailure(), equalTo(null));
         assertThat(FlattenProcessorConfig.getExcludeKeys(), equalTo(List.of()));
+        assertThat(FlattenProcessorConfig.getConflictStrategy(), equalTo(FieldConflictStrategy.OVERWRITE));
     }
 }
