@@ -4,7 +4,7 @@ import com.mongodb.MongoClientException;
 import com.mongodb.client.ChangeStreamIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
-import com.mongodb.client.MongoCursor;
+import com.mongodb.client.MongoChangeStreamCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.changestream.ChangeStreamDocument;
 import com.mongodb.client.model.changestream.FullDocument;
@@ -35,6 +35,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.mockito.InOrder;
 import org.mockito.Mock;
 import org.mockito.MockedStatic;
 import org.mockito.junit.jupiter.MockitoExtension;
@@ -57,6 +58,7 @@ import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Stream;
 
 import static org.awaitility.Awaitility.await;
@@ -66,7 +68,9 @@ import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
+import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.atLeast;
+import static org.mockito.Mockito.inOrder;
 import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.mockStatic;
@@ -76,6 +80,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 import static org.opensearch.dataprepper.plugins.mongo.client.BsonHelper.DOCUMENTDB_ID_FIELD_NAME;
+import static org.opensearch.dataprepper.plugins.mongo.client.BsonHelper.JSON_WRITER_SETTINGS;
 import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.BYTES_PROCESSED;
 import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.BYTES_RECEIVED;
 import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.FAILURE_ITEM_COUNTER_NAME;
@@ -121,6 +126,17 @@ public class StreamWorkerTest {
     @Mock
     private Counter stream5xxErrors;
 
+    @Mock
+    private MongoClient mongoClient;
+    @Mock
+    private MongoDatabase mongoDatabase;
+    @Mock
+    private MongoCollection<Document> col;
+    @Mock
+    private ChangeStreamIterable<Document> changeStreamIterable;
+    @Mock
+    private MongoChangeStreamCursor<ChangeStreamDocument<Document>> cursor;
+
     private StreamWorker streamWorker;
 
     private static final Random random = new Random();
@@ -139,6 +155,15 @@ public class StreamWorkerTest {
                 mockPartitionCheckpoint, mockPluginMetrics, 2, 1000, 10_000, 1_000, documentDBSourceAggregateMetrics);
     }
 
+    private void mockChangeStream() {
+        when(mongoClient.getDatabase(anyString())).thenReturn(mongoDatabase);
+        when(mongoDatabase.getCollection(anyString())).thenReturn(col);
+        when(col.watch(anyList())).thenReturn(changeStreamIterable);
+        when(changeStreamIterable.batchSize(1000)).thenReturn(changeStreamIterable);
+        when(changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP)).thenReturn(changeStreamIterable);
+        when(changeStreamIterable.cursor()).thenReturn(cursor);
+    }
+
     @Test
     void test_processStream_invalidCollection() {
         when(streamPartition.getCollection()).thenReturn(UUID.randomUUID().toString());
@@ -154,17 +179,7 @@ public class StreamWorkerTest {
         when(streamProgressState.shouldWaitForExport()).thenReturn(false);
         when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
         when(streamPartition.getCollection()).thenReturn(collection);
-        MongoClient mongoClient = mock(MongoClient.class);
-        MongoDatabase mongoDatabase = mock(MongoDatabase.class);
-        MongoCollection col = mock(MongoCollection.class);
-        ChangeStreamIterable changeStreamIterable = mock(ChangeStreamIterable.class);
-        MongoCursor cursor = mock(MongoCursor.class);
-        when(mongoClient.getDatabase(anyString())).thenReturn(mongoDatabase);
-        when(mongoDatabase.getCollection(anyString())).thenReturn(col);
-        when(col.watch(anyList())).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.batchSize(1000)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.iterator()).thenReturn(cursor);
+        mockChangeStream();
         when(cursor.hasNext()).thenReturn(true, true, false);
         ChangeStreamDocument streamDoc1 = mock(ChangeStreamDocument.class);
         ChangeStreamDocument streamDoc2 = mock(ChangeStreamDocument.class);
@@ -234,6 +249,219 @@ public class StreamWorkerTest {
         verify(stream5xxErrors, never()).increment();
     }
 
+    @Test
+    void test_processStream_marksStreamStartedAfterCursorOpensAndBeforeExportCompletes() {
+        final String collection = "database.collection";
+        when(streamProgressState.shouldWaitForExport()).thenReturn(true);
+        when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
+        when(streamPartition.getCollection()).thenReturn(collection);
+        when(mockPartitionCheckpoint.getGlobalStreamLoadStatus()).thenReturn(Optional.empty());
+        mockChangeStream();
+        final ExecutorService executorService = Executors.newSingleThreadExecutor();
+        final Future<?> future = executorService.submit(() -> {
+            try (MockedStatic<MongoDBConnection> mongoDBConnectionMockedStatic = mockStatic(MongoDBConnection.class)) {
+                mongoDBConnectionMockedStatic.when(() -> MongoDBConnection.getMongoClient(any(MongoDBSourceConfig.class)))
+                        .thenReturn(mongoClient);
+                streamWorker.processStream(streamPartition);
+            }
+        });
+        await()
+            .atMost(Duration.ofSeconds(10))
+            .untilAsserted(() -> verify(mockPartitionCheckpoint).getGlobalStreamLoadStatus());
+
+        final InOrder inOrder = inOrder(changeStreamIterable, mockPartitionCheckpoint);
+        inOrder.verify(changeStreamIterable).cursor();
+        inOrder.verify(mockPartitionCheckpoint).markStreamStarted();
+        inOrder.verify(mockPartitionCheckpoint).getGlobalStreamLoadStatus();
+        verify(cursor, never()).hasNext();
+
+        future.cancel(true);
+        executorService.shutdownNow();
+    }
+
+    @Test
+    void test_processStream_newStream_checkpointsCursorResumeTokenBeforeMarkingStreamStarted() {
+        final String collection = "database.collection";
+        when(streamProgressState.shouldWaitForExport()).thenReturn(true);
+        when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
+        when(streamPartition.getCollection()).thenReturn(collection);
+        when(mockPartitionCheckpoint.getGlobalStreamLoadStatus()).thenReturn(Optional.empty());
+        mockChangeStream();
+        final BsonDocument initialResumeToken = new BsonDocument("_data", new BsonString(UUID.randomUUID().toString()));
+        when(cursor.getResumeToken()).thenReturn(initialResumeToken);
+        final String expectedResumeToken = initialResumeToken.toJson(JSON_WRITER_SETTINGS);
+        final ExecutorService executorService = Executors.newSingleThreadExecutor();
+        final Future<?> future = executorService.submit(() -> {
+            try (MockedStatic<MongoDBConnection> mongoDBConnectionMockedStatic = mockStatic(MongoDBConnection.class)) {
+                mongoDBConnectionMockedStatic.when(() -> MongoDBConnection.getMongoClient(any(MongoDBSourceConfig.class)))
+                        .thenReturn(mongoClient);
+                streamWorker.processStream(streamPartition);
+            }
+        });
+        await()
+            .atMost(Duration.ofSeconds(10))
+            .untilAsserted(() -> verify(mockPartitionCheckpoint).getGlobalStreamLoadStatus());
+
+        final InOrder inOrder = inOrder(changeStreamIterable, mockPartitionCheckpoint);
+        inOrder.verify(changeStreamIterable).cursor();
+        inOrder.verify(mockPartitionCheckpoint).checkpoint(expectedResumeToken, 0);
+        inOrder.verify(mockPartitionCheckpoint).markStreamStarted();
+        inOrder.verify(mockPartitionCheckpoint).getGlobalStreamLoadStatus();
+
+        future.cancel(true);
+        executorService.shutdownNow();
+    }
+
+    @Test
+    void test_processStream_newStream_resumeTokenAvailableAfterTryNext_checkpointsItBeforeMarkingStreamStarted() {
+        final String collection = "database.collection";
+        when(streamProgressState.shouldWaitForExport()).thenReturn(true);
+        when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
+        when(streamPartition.getCollection()).thenReturn(collection);
+        when(mockPartitionCheckpoint.getGlobalStreamLoadStatus()).thenReturn(Optional.empty());
+        mockChangeStream();
+        final BsonDocument initialResumeToken = new BsonDocument("_data", new BsonString(UUID.randomUUID().toString()));
+        when(cursor.getResumeToken()).thenReturn(null, initialResumeToken);
+        when(cursor.tryNext()).thenReturn(null);
+        final String expectedResumeToken = initialResumeToken.toJson(JSON_WRITER_SETTINGS);
+        final ExecutorService executorService = Executors.newSingleThreadExecutor();
+        final Future<?> future = executorService.submit(() -> {
+            try (MockedStatic<MongoDBConnection> mongoDBConnectionMockedStatic = mockStatic(MongoDBConnection.class)) {
+                mongoDBConnectionMockedStatic.when(() -> MongoDBConnection.getMongoClient(any(MongoDBSourceConfig.class)))
+                        .thenReturn(mongoClient);
+                streamWorker.processStream(streamPartition);
+            }
+        });
+        await()
+            .atMost(Duration.ofSeconds(10))
+            .untilAsserted(() -> verify(mockPartitionCheckpoint).getGlobalStreamLoadStatus());
+
+        final InOrder inOrder = inOrder(cursor, mockPartitionCheckpoint);
+        inOrder.verify(cursor).tryNext();
+        inOrder.verify(mockPartitionCheckpoint).checkpoint(expectedResumeToken, 0);
+        inOrder.verify(mockPartitionCheckpoint).markStreamStarted();
+
+        future.cancel(true);
+        executorService.shutdownNow();
+    }
+
+    @Test
+    void test_processStream_newStream_tryNextReturnsEvent_checkpointsTokenAfterTryNextAndProcessesEvent() {
+        final String collection = "database.collection";
+        when(streamProgressState.shouldWaitForExport()).thenReturn(false);
+        when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
+        when(streamPartition.getCollection()).thenReturn(collection);
+        mockChangeStream();
+        final ChangeStreamDocument<Document> streamDoc = mock(ChangeStreamDocument.class);
+        final String eventResumeToken = new BsonDocument("_data", new BsonString(UUID.randomUUID().toString()))
+                .toJson(JSON_WRITER_SETTINGS);
+        final String documentJson = UUID.randomUUID().toString();
+        final Document document = mock(Document.class);
+        final BsonDocument documentKey = mock(BsonDocument.class);
+        final BsonTimestamp clusterTime = mock(BsonTimestamp.class);
+        when(clusterTime.getTime()).thenReturn(random.nextInt());
+        when(document.toJson(any(JsonWriterSettings.class))).thenReturn(documentJson);
+        when(documentKey.get("_id")).thenReturn(new BsonInt32(random.nextInt()));
+        when(streamDoc.getResumeToken()).thenReturn(BsonDocument.parse(eventResumeToken));
+        when(streamDoc.getOperationType()).thenReturn(OperationType.INSERT);
+        when(streamDoc.getFullDocument()).thenReturn(document);
+        when(streamDoc.getDocumentKey()).thenReturn(documentKey);
+        when(streamDoc.getClusterTime()).thenReturn(clusterTime);
+        when(cursor.getResumeToken()).thenReturn(null, BsonDocument.parse(eventResumeToken));
+        when(cursor.tryNext()).thenReturn(streamDoc);
+        when(cursor.hasNext()).thenReturn(false);
+        final S3PartitionStatus s3PartitionStatus = mock(S3PartitionStatus.class);
+        when(s3PartitionStatus.getPartitions()).thenReturn(List.of("first"));
+        when(mockPartitionCheckpoint.getGlobalS3FolderCreationStatus(collection)).thenReturn(Optional.of(s3PartitionStatus));
+        when(mockRecordConverter.convert(anyString(), anyLong(), anyLong(), any(OperationType.class), anyString())).thenReturn(mock(Event.class));
+        final ExecutorService executorService = Executors.newSingleThreadExecutor();
+        final Future<?> future = executorService.submit(() -> {
+            try (MockedStatic<MongoDBConnection> mongoDBConnectionMockedStatic = mockStatic(MongoDBConnection.class)) {
+                mongoDBConnectionMockedStatic.when(() -> MongoDBConnection.getMongoClient(any(MongoDBSourceConfig.class)))
+                        .thenReturn(mongoClient);
+                streamWorker.processStream(streamPartition);
+            }
+        });
+        await()
+            .atMost(Duration.ofSeconds(10))
+            .untilAsserted(() -> verify(mongoClient).close());
+
+        verify(mockRecordConverter).convert(eq(documentJson), anyLong(), anyLong(), eq(OperationType.INSERT), eq(BsonType.INT32.name()));
+        verify(mockRecordBufferWriter).writeToBuffer(eq(null), any());
+        verify(cursor, never()).next();
+        final InOrder inOrder = inOrder(mockPartitionCheckpoint);
+        inOrder.verify(mockPartitionCheckpoint).checkpoint(eventResumeToken, 0);
+        inOrder.verify(mockPartitionCheckpoint).markStreamStarted();
+        verify(mockPartitionCheckpoint).checkpoint(eventResumeToken, 1);
+
+        future.cancel(true);
+        executorService.shutdownNow();
+    }
+
+    @Test
+    void test_processStream_newStream_cursorWithoutResumeToken_marksStreamStartedWithoutCheckpoint() {
+        final String collection = "database.collection";
+        when(streamProgressState.shouldWaitForExport()).thenReturn(true);
+        when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
+        when(streamPartition.getCollection()).thenReturn(collection);
+        when(mockPartitionCheckpoint.getGlobalStreamLoadStatus()).thenReturn(Optional.empty());
+        mockChangeStream();
+        when(cursor.getResumeToken()).thenReturn(null);
+        final ExecutorService executorService = Executors.newSingleThreadExecutor();
+        final Future<?> future = executorService.submit(() -> {
+            try (MockedStatic<MongoDBConnection> mongoDBConnectionMockedStatic = mockStatic(MongoDBConnection.class)) {
+                mongoDBConnectionMockedStatic.when(() -> MongoDBConnection.getMongoClient(any(MongoDBSourceConfig.class)))
+                        .thenReturn(mongoClient);
+                streamWorker.processStream(streamPartition);
+            }
+        });
+        await()
+            .atMost(Duration.ofSeconds(10))
+            .untilAsserted(() -> verify(mockPartitionCheckpoint).getGlobalStreamLoadStatus());
+
+        verify(cursor).tryNext();
+        verify(mockPartitionCheckpoint).markStreamStarted();
+        verify(mockPartitionCheckpoint, never()).checkpoint(any(), anyLong());
+
+        future.cancel(true);
+        executorService.shutdownNow();
+    }
+
+    @Test
+    void test_processStream_resumedStream_periodicCheckpointKeepsSavedResumeToken() {
+        final String collection = "database.collection";
+        final String savedResumeToken = new BsonDocument("_data", new BsonString(UUID.randomUUID().toString()))
+                .toJson(JSON_WRITER_SETTINGS);
+        final long loadedRecords = random.nextInt(1000);
+        when(streamProgressState.shouldWaitForExport()).thenReturn(true);
+        when(streamProgressState.getResumeToken()).thenReturn(savedResumeToken);
+        when(streamProgressState.getLoadedRecords()).thenReturn(loadedRecords);
+        when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
+        when(streamPartition.getCollection()).thenReturn(collection);
+        when(mockPartitionCheckpoint.getGlobalStreamLoadStatus()).thenReturn(Optional.empty());
+        mockChangeStream();
+        when(changeStreamIterable.resumeAfter(any(BsonDocument.class))).thenReturn(changeStreamIterable);
+        when(changeStreamIterable.maxAwaitTime(60, TimeUnit.SECONDS)).thenReturn(changeStreamIterable);
+        final ExecutorService executorService = Executors.newSingleThreadExecutor();
+        final Future<?> future = executorService.submit(() -> {
+            try (MockedStatic<MongoDBConnection> mongoDBConnectionMockedStatic = mockStatic(MongoDBConnection.class)) {
+                mongoDBConnectionMockedStatic.when(() -> MongoDBConnection.getMongoClient(any(MongoDBSourceConfig.class)))
+                        .thenReturn(mongoClient);
+                streamWorker.processStream(streamPartition);
+            }
+        });
+        await()
+            .atMost(Duration.ofSeconds(20))
+            .untilAsserted(() -> verify(mockPartitionCheckpoint).checkpoint(savedResumeToken, loadedRecords));
+
+        verify(changeStreamIterable).resumeAfter(BsonDocument.parse(savedResumeToken));
+        verify(cursor, never()).getResumeToken();
+        verify(mockPartitionCheckpoint, never()).checkpoint(isNull(), anyLong());
+
+        future.cancel(true);
+        executorService.shutdownNow();
+    }
+
 
     @Test
     void test_processStream_mongoClientFailure() {
@@ -260,17 +488,7 @@ public class StreamWorkerTest {
         when(streamProgressState.shouldWaitForExport()).thenReturn(false);
         when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
         when(streamPartition.getCollection()).thenReturn(collection);
-        MongoClient mongoClient = mock(MongoClient.class);
-        MongoDatabase mongoDatabase = mock(MongoDatabase.class);
-        MongoCollection col = mock(MongoCollection.class);
-        ChangeStreamIterable changeStreamIterable = mock(ChangeStreamIterable.class);
-        MongoCursor cursor = mock(MongoCursor.class);
-        when(mongoClient.getDatabase(anyString())).thenReturn(mongoDatabase);
-        when(mongoDatabase.getCollection(anyString())).thenReturn(col);
-        when(col.watch(anyList())).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.batchSize(1000)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.iterator()).thenReturn(cursor);
+        mockChangeStream();
         when(cursor.hasNext()).thenReturn(true)
                 .thenReturn(true)
                 .thenReturn(true)
@@ -353,17 +571,7 @@ public class StreamWorkerTest {
         when(streamProgressState.shouldWaitForExport()).thenReturn(false);
         when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
         when(streamPartition.getCollection()).thenReturn(collection);
-        MongoClient mongoClient = mock(MongoClient.class);
-        MongoDatabase mongoDatabase = mock(MongoDatabase.class);
-        MongoCollection col = mock(MongoCollection.class);
-        ChangeStreamIterable changeStreamIterable = mock(ChangeStreamIterable.class);
-        MongoCursor cursor = mock(MongoCursor.class);
-        when(mongoClient.getDatabase(anyString())).thenReturn(mongoDatabase);
-        when(mongoDatabase.getCollection(anyString())).thenReturn(col);
-        when(col.watch(anyList())).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.batchSize(1000)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.iterator()).thenReturn(cursor);
+        mockChangeStream();
         S3PartitionStatus s3PartitionStatus = mock(S3PartitionStatus.class);
         when(mockPartitionCheckpoint.getGlobalS3FolderCreationStatus(collection)).thenReturn(Optional.of(s3PartitionStatus));
         final List<String> partitions = List.of("first", "second");
@@ -394,17 +602,7 @@ public class StreamWorkerTest {
         when(streamProgressState.shouldWaitForExport()).thenReturn(false);
         when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
         when(streamPartition.getCollection()).thenReturn(collection);
-        MongoClient mongoClient = mock(MongoClient.class);
-        MongoDatabase mongoDatabase = mock(MongoDatabase.class);
-        MongoCollection col = mock(MongoCollection.class);
-        ChangeStreamIterable changeStreamIterable = mock(ChangeStreamIterable.class);
-        MongoCursor cursor = mock(MongoCursor.class);
-        when(mongoClient.getDatabase(anyString())).thenReturn(mongoDatabase);
-        when(mongoDatabase.getCollection(anyString())).thenReturn(col);
-        when(col.watch(anyList())).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.batchSize(1000)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.iterator()).thenReturn(cursor);
+        mockChangeStream();
         when(cursor.hasNext()).thenReturn(true, true, true);
         ChangeStreamDocument streamDoc1 = mock(ChangeStreamDocument.class);
         ChangeStreamDocument streamDoc2 = mock(ChangeStreamDocument.class);
@@ -466,17 +664,7 @@ public class StreamWorkerTest {
         when(streamProgressState.shouldWaitForExport()).thenReturn(false);
         when(streamPartition.getProgressState()).thenReturn(Optional.of(streamProgressState));
         when(streamPartition.getCollection()).thenReturn(collection);
-        MongoClient mongoClient = mock(MongoClient.class);
-        MongoDatabase mongoDatabase = mock(MongoDatabase.class);
-        MongoCollection col = mock(MongoCollection.class);
-        ChangeStreamIterable changeStreamIterable = mock(ChangeStreamIterable.class);
-        MongoCursor cursor = mock(MongoCursor.class);
-        when(mongoClient.getDatabase(anyString())).thenReturn(mongoDatabase);
-        when(mongoDatabase.getCollection(anyString())).thenReturn(col);
-        when(col.watch(anyList())).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.batchSize(1000)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP)).thenReturn(changeStreamIterable);
-        when(changeStreamIterable.iterator()).thenReturn(cursor);
+        mockChangeStream();
         when(cursor.hasNext()).thenReturn(true, false);
         ChangeStreamDocument streamDoc1 = mock(ChangeStreamDocument.class);
         BsonDocument key1 = mock(BsonDocument.class);

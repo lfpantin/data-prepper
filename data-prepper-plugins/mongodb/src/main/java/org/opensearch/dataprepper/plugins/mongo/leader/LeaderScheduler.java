@@ -191,6 +191,7 @@ public class LeaderScheduler implements Runnable {
         exportProgressState.setCollectionName(collectionConfig.getCollectionName());
         exportProgressState.setDatabaseName(collectionConfig.getDatabaseName());
         exportProgressState.setExportTime(exportTime.toString()); // information purpose
+        exportProgressState.setWaitForStreamStart(collectionConfig.isStream());
         final ExportPartition exportPartition = new ExportPartition(collectionConfig.getCollection(),
                 collectionConfig.getExportBatchSize(), exportTime, exportProgressState);
         coordinator.createPartition(exportPartition);

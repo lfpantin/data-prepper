@@ -61,6 +61,7 @@ import static org.opensearch.dataprepper.plugins.mongo.model.ExportLoadStatus.LO
 import static org.opensearch.dataprepper.plugins.mongo.model.ExportLoadStatus.TOTAL_PARTITIONS;
 import static org.opensearch.dataprepper.plugins.mongo.model.ExportLoadStatus.TOTAL_PARTITIONS_COMPLETE;
 import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.STREAM_PREFIX;
+import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.STREAM_STARTED_PREFIX;
 
 @ExtendWith(MockitoExtension.class)
 public class ExportSchedulerTest {
@@ -124,6 +125,54 @@ public class ExportSchedulerTest {
         future.cancel(true);
         verifyNoInteractions(mongoDBExportPartitionSupplier);
         verify(coordinator, never()).createPartition(any());
+        executorService.shutdownNow();
+    }
+
+    @Test
+    void test_export_waits_for_stream_start() {
+        exportScheduler = new ExportScheduler(coordinator, mongoDBExportPartitionSupplier, pluginMetrics);
+        final String collection = UUID.randomUUID().toString();
+        final ExportProgressState exportProgressState = new ExportProgressState();
+        exportProgressState.setWaitForStreamStart(true);
+        exportPartition = new ExportPartition(collection, new Random().nextInt(), Instant.now(), exportProgressState);
+        given(coordinator.acquireAvailablePartition(ExportPartition.PARTITION_TYPE)).willReturn(Optional.of(exportPartition));
+        given(coordinator.getPartition(STREAM_STARTED_PREFIX + collection)).willReturn(Optional.empty());
+
+        ExecutorService executorService = Executors.newSingleThreadExecutor();
+        final Future<?> future = executorService.submit(() -> exportScheduler.run());
+        await()
+            .atMost(Duration.ofSeconds(2))
+            .untilAsserted(() -> verify(coordinator).giveUpPartition(exportPartition));
+
+        future.cancel(true);
+        verifyNoInteractions(mongoDBExportPartitionSupplier);
+        verify(coordinator, never()).getPartition(EXPORT_PREFIX + collection);
+        verify(coordinator, never()).createPartition(any());
+        executorService.shutdownNow();
+    }
+
+    @Test
+    void test_export_runs_after_stream_start() {
+        exportScheduler = new ExportScheduler(coordinator, mongoDBExportPartitionSupplier, pluginMetrics);
+        final String collection = UUID.randomUUID().toString();
+        final ExportProgressState exportProgressState = new ExportProgressState();
+        exportProgressState.setWaitForStreamStart(true);
+        exportPartition = new ExportPartition(collection, new Random().nextInt(), Instant.now(), exportProgressState);
+        given(coordinator.acquireAvailablePartition(ExportPartition.PARTITION_TYPE)).willReturn(Optional.of(exportPartition));
+        given(coordinator.getPartition(STREAM_STARTED_PREFIX + collection))
+                .willReturn(Optional.of(new GlobalState(STREAM_STARTED_PREFIX + collection, null)));
+        given(coordinator.getPartition(EXPORT_PREFIX + collection)).willReturn(Optional.of(globalState));
+        given(mongoDBExportPartitionSupplier.apply(exportPartition)).willReturn(partitionIdentifierBatch);
+        given(partitionIdentifierBatch.getPartitionIdentifiers()).willReturn(Collections.emptyList());
+
+        ExecutorService executorService = Executors.newSingleThreadExecutor();
+        final Future<?> future = executorService.submit(() -> exportScheduler.run());
+        await()
+            .atMost(Duration.ofSeconds(2))
+            .untilAsserted(() -> verify(mongoDBExportPartitionSupplier).apply(exportPartition));
+
+        future.cancel(true);
+        verify(coordinator, never()).giveUpPartition(exportPartition);
         executorService.shutdownNow();
     }
 

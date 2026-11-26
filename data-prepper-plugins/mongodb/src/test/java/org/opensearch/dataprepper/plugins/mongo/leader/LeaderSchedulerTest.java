@@ -117,6 +117,8 @@ public class LeaderSchedulerTest {
                 enhancedSourcePartitionArgumentCaptor.getAllValues();
         assertThat(allEnhancedSourcePartitions.get(0), instanceOf(GlobalState.class));
         assertThat(allEnhancedSourcePartitions.get(1), instanceOf(ExportPartition.class));
+        final ExportPartition exportPartition = (ExportPartition) allEnhancedSourcePartitions.get(1);
+        assertThat(exportPartition.getProgressState().get().shouldWaitForStreamStart(), is(true));
         assertThat(allEnhancedSourcePartitions.get(2), instanceOf(GlobalState.class));
         final GlobalState exportGlobalState = (GlobalState) allEnhancedSourcePartitions.get(2);
         assertThat(exportGlobalState.getPartitionKey(), startsWith(EXPORT_PREFIX));
@@ -176,6 +178,8 @@ public class LeaderSchedulerTest {
                 enhancedSourcePartitionArgumentCaptor.getAllValues();
         assertThat(allEnhancedSourcePartitions.get(0), instanceOf(GlobalState.class));
         assertThat(allEnhancedSourcePartitions.get(1), instanceOf(ExportPartition.class));
+        final ExportPartition exportPartition = (ExportPartition) allEnhancedSourcePartitions.get(1);
+        assertThat(exportPartition.getProgressState().get().shouldWaitForStreamStart(), is(false));
         assertThat(allEnhancedSourcePartitions.get(2), instanceOf(GlobalState.class));
         final GlobalState exportGlobalState = (GlobalState) allEnhancedSourcePartitions.get(2);
         assertThat(exportGlobalState.getPartitionKey(), startsWith(EXPORT_PREFIX));

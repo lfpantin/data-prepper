@@ -21,6 +21,7 @@ import java.util.Optional;
 
 import static org.opensearch.dataprepper.model.source.s3.S3ScanEnvironmentVariables.STOP_S3_SCAN_PROCESSING_PROPERTY;
 import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.STREAM_PREFIX;
+import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.STREAM_STARTED_PREFIX;
 
 /**
  * A helper class to handle the data query partition status and the progress state
@@ -81,6 +82,15 @@ public class DataStreamPartitionCheckpoint extends S3FolderPartitionCoordinator 
         setProgressState(null, 0);
         enhancedSourceCoordinator.giveUpPartition(streamPartition);
         System.clearProperty(STOP_S3_SCAN_PROCESSING_PROPERTY);
+    }
+
+    /**
+     * Records in the coordination store that the change stream for this collection is open,
+     * so the export can start scanning the collection without missing changes.
+     */
+    public void markStreamStarted() {
+        LOG.info("Marking change stream as started for collection {}", streamPartition.getCollection());
+        enhancedSourceCoordinator.createPartition(new GlobalState(STREAM_STARTED_PREFIX + streamPartition.getCollection(), null));
     }
 
     public Optional<StreamLoadStatus> getGlobalStreamLoadStatus() {

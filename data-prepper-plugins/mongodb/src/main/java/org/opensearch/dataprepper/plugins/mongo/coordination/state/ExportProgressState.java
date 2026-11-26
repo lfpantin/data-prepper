@@ -24,6 +24,8 @@ public class ExportProgressState {
     @JsonProperty("lastEndDocId")
     private Object lastEndDocId;
 
+    @JsonProperty("waitForStreamStart")
+    private boolean waitForStreamStart = false;
 
     public String getDatabaseName() {
         return databaseName;
@@ -63,5 +65,13 @@ public class ExportProgressState {
 
     public void setLastEndDocId(Object lastEndDocId) {
         this.lastEndDocId = lastEndDocId;
+    }
+
+    public boolean shouldWaitForStreamStart() {
+        return waitForStreamStart;
+    }
+
+    public void setWaitForStreamStart(boolean waitForStreamStart) {
+        this.waitForStreamStart = waitForStreamStart;
     }
 }

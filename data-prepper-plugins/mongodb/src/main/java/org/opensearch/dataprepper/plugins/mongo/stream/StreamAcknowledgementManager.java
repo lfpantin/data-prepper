@@ -176,7 +176,7 @@ public class StreamAcknowledgementManager {
     }
 
     void shutdown() {
-        executorService.shutdown();
+        executorService.shutdownNow();
     }
 
     @VisibleForTesting

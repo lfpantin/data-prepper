@@ -1,6 +1,7 @@
 package org.opensearch.dataprepper.plugins.mongo.stream;
 
 import io.micrometer.core.instrument.Counter;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
@@ -76,6 +77,11 @@ public class StreamAcknowledgementManagerTest {
         when(pluginMetrics.counter(GIVE_UP_PARTITION_COUNT)).thenReturn(giveupPartitionCount);
 
         streamAckManager = new StreamAcknowledgementManager(acknowledgementSetManager, partitionCheckpoint, timeout, 0, 0, pluginMetrics);
+    }
+
+    @AfterEach
+    public void tearDown() {
+        streamAckManager.shutdown();
     }
 
     @Test

@@ -2,10 +2,12 @@ package org.opensearch.dataprepper.plugins.mongo.stream;
 
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
+import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.opensearch.dataprepper.model.source.coordinator.enhanced.EnhancedSourceCoordinator;
+import org.opensearch.dataprepper.plugins.mongo.coordination.partition.GlobalState;
 import org.opensearch.dataprepper.plugins.mongo.coordination.partition.StreamPartition;
 import org.opensearch.dataprepper.plugins.mongo.coordination.state.StreamProgressState;
 
@@ -14,10 +16,13 @@ import java.util.Optional;
 import java.util.Random;
 import java.util.UUID;
 
+import static org.hamcrest.MatcherAssert.assertThat;
+import static org.hamcrest.Matchers.equalTo;
 import static org.mockito.ArgumentMatchers.anyLong;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 import static org.opensearch.dataprepper.plugins.mongo.stream.DataStreamPartitionCheckpoint.CHECKPOINT_OWNERSHIP_TIMEOUT_INCREASE;
+import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.STREAM_STARTED_PREFIX;
 
 @ExtendWith(MockitoExtension.class)
 public class DataStreamPartitionCheckpointTest {
@@ -67,5 +72,15 @@ public class DataStreamPartitionCheckpointTest {
     public void extendLease_success() {
         dataStreamPartitionCheckpoint.extendLease();
         verify(enhancedSourceCoordinator).saveProgressStateForPartition(streamPartition, CHECKPOINT_OWNERSHIP_TIMEOUT_INCREASE);
+    }
+
+    @Test
+    public void markStreamStarted_createsStreamStartedGlobalState() {
+        final String collection = UUID.randomUUID().toString();
+        when(streamPartition.getCollection()).thenReturn(collection);
+        dataStreamPartitionCheckpoint.markStreamStarted();
+        final ArgumentCaptor<GlobalState> globalStateCaptor = ArgumentCaptor.forClass(GlobalState.class);
+        verify(enhancedSourceCoordinator).createPartition(globalStateCaptor.capture());
+        assertThat(globalStateCaptor.getValue().getPartitionKey(), equalTo(STREAM_STARTED_PREFIX + collection));
     }
 }

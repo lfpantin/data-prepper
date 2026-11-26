@@ -4,7 +4,7 @@ import com.mongodb.MongoClientException;
 import com.mongodb.client.ChangeStreamIterable;
 import com.mongodb.client.MongoClient;
 import com.mongodb.client.MongoCollection;
-import com.mongodb.client.MongoCursor;
+import com.mongodb.client.MongoChangeStreamCursor;
 import com.mongodb.client.MongoDatabase;
 import com.mongodb.client.model.Aggregates;
 import com.mongodb.client.model.Projections;
@@ -49,6 +49,7 @@ import static org.opensearch.dataprepper.plugins.mongo.client.BsonHelper.UNKNOWN
 
 public class StreamWorker {
     public static final String STREAM_PREFIX = "STREAM-";
+    public static final String STREAM_STARTED_PREFIX = "STREAM_STARTED-";
     private static final Logger LOG = LoggerFactory.getLogger(StreamWorker.class);
     private static final int DEFAULT_EXPORT_COMPLETE_WAIT_INTERVAL_MILLIS = 90_000;
     private static final String COLLECTION_SPLITTER = "\\.";
@@ -90,6 +91,7 @@ public class StreamWorker {
     long lastBufferWriteTime = System.currentTimeMillis();
     private String checkPointToken = null;
     private long recordCount = 0;
+    private ChangeStreamDocument<Document> pendingEvent = null;
     private final Lock lock;
 
     public static StreamWorker create(final RecordBufferWriter recordBufferWriter,
@@ -145,7 +147,7 @@ public class StreamWorker {
 
     }
 
-    private MongoCursor<ChangeStreamDocument<Document>> getChangeStreamCursor(final MongoCollection<Document> collection,
+    private MongoChangeStreamCursor<ChangeStreamDocument<Document>> getChangeStreamCursor(final MongoCollection<Document> collection,
                             final String resumeToken
                             ) {
         final ChangeStreamIterable<Document> changeStreamIterable = collection.watch(
@@ -153,9 +155,9 @@ public class StreamWorker {
                 .batchSize(streamBatchSize);
 
         if (resumeToken == null) {
-            return changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP).iterator();
+            return changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP).cursor();
         } else {
-            return changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP).resumeAfter(BsonDocument.parse(resumeToken)).maxAwaitTime(60, TimeUnit.SECONDS).iterator();
+            return changeStreamIterable.fullDocument(FullDocument.UPDATE_LOOKUP).resumeAfter(BsonDocument.parse(resumeToken)).maxAwaitTime(60, TimeUnit.SECONDS).cursor();
         }
     }
 
@@ -175,9 +177,20 @@ public class StreamWorker {
         documentDBAggregateMetrics.getStreamApiInvocations().increment();
 
         Optional<String> resumeToken = streamPartition.getProgressState().map(StreamProgressState::getResumeToken);
-        resumeToken.ifPresent(token -> checkPointToken = token);
         Optional<Long> loadedRecords = streamPartition.getProgressState().map(StreamProgressState::getLoadedRecords);
-        loadedRecords.ifPresent(count -> recordCount = count);
+        lock.lock();
+        try {
+            resumeToken.ifPresent(token -> {
+                checkPointToken = token;
+                lastLocalCheckpoint = token;
+            });
+            loadedRecords.ifPresent(count -> {
+                recordCount = count;
+                lastLocalRecordCount = count;
+            });
+        } finally {
+            lock.unlock();
+        }
 
         final String collectionDbName = streamPartition.getCollection();
         List<String> collectionDBNameList = List.of(collectionDbName.split(COLLECTION_SPLITTER));
@@ -194,7 +207,11 @@ public class StreamWorker {
             // Access the collection you want to stream data from
             MongoCollection<Document> collection = database.getCollection(collectionDbName.substring(collectionDBNameList.get(0).length() + 1));
 
-            try (MongoCursor<ChangeStreamDocument<Document>> cursor = getChangeStreamCursor(collection, resumeToken.orElse(null))) {
+            try (MongoChangeStreamCursor<ChangeStreamDocument<Document>> cursor = getChangeStreamCursor(collection, resumeToken.orElse(null))) {
+                if (resumeToken.isEmpty()) {
+                    checkpointInitialResumeToken(cursor);
+                }
+                partitionCheckpoint.markStreamStarted();
                 while ((shouldWaitForExport(streamPartition) || shouldWaitForS3Partition(streamPartition.getCollection())) && !Thread.currentThread().isInterrupted()) {
                     LOG.info("Initial load not complete for collection {}, waiting for initial load to be complete before resuming streams.", collectionDbName);
                     try {
@@ -214,9 +231,9 @@ public class StreamWorker {
                 recordConverter.initializePartitions(s3Partitions);
                 LOG.info("Starting to watch streams for change events.");
                 while (!Thread.currentThread().isInterrupted() && !stopWorker) {
-                    if (cursor.hasNext()) {
+                    if (hasNextEvent(cursor)) {
                         try {
-                            final ChangeStreamDocument<Document> document = cursor.next();
+                            final ChangeStreamDocument<Document> document = nextEvent(cursor);
                             final OperationType operationType = document.getOperationType();
                             LOG.debug("Event Operation type {}", operationType);
                             if (isCRUDOperation(operationType)) {
@@ -307,6 +324,38 @@ public class StreamWorker {
                 streamAcknowledgementManager.shutdown();
             }
         }
+    }
+
+    private void checkpointInitialResumeToken(final MongoChangeStreamCursor<ChangeStreamDocument<Document>> cursor) {
+        if (cursor.getResumeToken() == null) {
+            pendingEvent = cursor.tryNext();
+        }
+        final BsonDocument initialResumeToken = cursor.getResumeToken();
+        if (initialResumeToken == null) {
+            LOG.warn("The change stream cursor has no resume token yet, the stream restarts from the current time if this worker stops before the first change event.");
+            return;
+        }
+        lock.lock();
+        try {
+            checkPointToken = initialResumeToken.toJson(JSON_WRITER_SETTINGS);
+            lastLocalCheckpoint = checkPointToken;
+            partitionCheckpoint.checkpoint(checkPointToken, recordCount);
+        } finally {
+            lock.unlock();
+        }
+    }
+
+    private boolean hasNextEvent(final MongoChangeStreamCursor<ChangeStreamDocument<Document>> cursor) {
+        return pendingEvent != null || cursor.hasNext();
+    }
+
+    private ChangeStreamDocument<Document> nextEvent(final MongoChangeStreamCursor<ChangeStreamDocument<Document>> cursor) {
+        if (pendingEvent == null) {
+            return cursor.next();
+        }
+        final ChangeStreamDocument<Document> event = pendingEvent;
+        pendingEvent = null;
+        return event;
     }
 
     private long calculateTieBreakingVersionFromTimestamp(final int eventTimeInEpochSeconds) {

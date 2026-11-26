@@ -28,6 +28,7 @@ import java.util.Optional;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.STREAM_PREFIX;
+import static org.opensearch.dataprepper.plugins.mongo.stream.StreamWorker.STREAM_STARTED_PREFIX;
 
 public class ExportScheduler implements Runnable {
     public static final String EXPORT_PREFIX = "EXPORT-";
@@ -74,24 +75,12 @@ public class ExportScheduler implements Runnable {
                     final ExportPartition exportPartition = (ExportPartition) sourcePartition.get();
                     LOG.info("Acquired an export partition: {}", exportPartition.getPartitionKey());
 
-                    final String exportPartitionKey = EXPORT_PREFIX + exportPartition.getCollection();
-                    Optional<EnhancedSourcePartition> globalPartition = enhancedSourceCoordinator
-                            .getPartition(exportPartitionKey);
-                    while (globalPartition.isEmpty()) {
-                        LOG.warn("Wait for global partition to be created.");
-                        Thread.sleep(DEFAULT_GET_PARTITION_BACKOFF_MILLIS);
-                        globalPartition = enhancedSourceCoordinator.getPartition(exportPartitionKey);
-                    }
-
-                    final PartitionIdentifierBatch partitionIdentifierBatch = mongoDBExportPartitionSupplier.apply(exportPartition);
-
-                    createDataQueryPartitions(
-                            Instant.now(), partitionIdentifierBatch.getPartitionIdentifiers(), (GlobalState) globalPartition.get());
-                    updateExportPartition(exportPartition, partitionIdentifierBatch);
-
-                    if (partitionIdentifierBatch.isLastBatch()) {
-                        completeExportPartition(exportPartition, partitionIdentifierBatch.getPartitionIdentifiers().isEmpty());
-                        markTotalPartitionsAsComplete(exportPartition.getCollection());
+                    if (shouldWaitForStreamStart(exportPartition)) {
+                        LOG.info("Change stream for collection {} has not started yet, waiting before starting the export.",
+                                exportPartition.getCollection());
+                        enhancedSourceCoordinator.giveUpPartition(exportPartition);
+                    } else {
+                        processExportPartition(exportPartition);
                     }
                 }
                 try {
@@ -111,6 +100,36 @@ public class ExportScheduler implements Runnable {
             }
         }
         LOG.warn("Export scheduler interrupted, looks like shutdown has triggered");
+    }
+
+    private boolean shouldWaitForStreamStart(final ExportPartition exportPartition) {
+        final boolean waitForStreamStart = exportPartition.getProgressState()
+                .map(ExportProgressState::shouldWaitForStreamStart)
+                .orElse(false);
+        return waitForStreamStart &&
+                enhancedSourceCoordinator.getPartition(STREAM_STARTED_PREFIX + exportPartition.getCollection()).isEmpty();
+    }
+
+    private void processExportPartition(final ExportPartition exportPartition) throws InterruptedException {
+        final String exportPartitionKey = EXPORT_PREFIX + exportPartition.getCollection();
+        Optional<EnhancedSourcePartition> globalPartition = enhancedSourceCoordinator
+                .getPartition(exportPartitionKey);
+        while (globalPartition.isEmpty()) {
+            LOG.warn("Wait for global partition to be created.");
+            Thread.sleep(DEFAULT_GET_PARTITION_BACKOFF_MILLIS);
+            globalPartition = enhancedSourceCoordinator.getPartition(exportPartitionKey);
+        }
+
+        final PartitionIdentifierBatch partitionIdentifierBatch = mongoDBExportPartitionSupplier.apply(exportPartition);
+
+        createDataQueryPartitions(
+                Instant.now(), partitionIdentifierBatch.getPartitionIdentifiers(), (GlobalState) globalPartition.get());
+        updateExportPartition(exportPartition, partitionIdentifierBatch);
+
+        if (partitionIdentifierBatch.isLastBatch()) {
+            completeExportPartition(exportPartition, partitionIdentifierBatch.getPartitionIdentifiers().isEmpty());
+            markTotalPartitionsAsComplete(exportPartition.getCollection());
+        }
     }
 
     private boolean createDataQueryPartitions(final Instant exportTime, final List<PartitionIdentifier> partitionIdentifiers,
